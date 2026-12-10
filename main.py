@@ -1,338 +1,373 @@
 #!/usr/bin/env python3
-"""BTC Ledger bot (agent-fun/btc-ledger/v2) — draft v2.
+"""Relative-momentum ledger trader (v2).
 
-Long-only relative-momentum bot, cash = BTC. One decision per candle line,
-lockstep stdin/stdout, deterministic integer math only (no floats, no time,
-no randomness, no network, no stdout logging).
+Cash is BTC; the tradable book is ETH, SOL and RAY quoted in BTC. The
+process answers every input candle with exactly one JSON decision and
+flushes it immediately, so it can run in lockstep with the engine.
 
-Design (see DESIGN-btc-ledger.md for the v1 rationale, ACC-BTC-LEDGER.md
-for the v2 change):
-  * Fast trigger: an asset's 2h (8-step) BTC-quoted return above +1.75%, with
-    its 8h (32-step) return positive — a sharp relative move confirmed by the
-    medium trend. Entry only in the strongest asset by slow momentum per unit
-    of volatility (risk-adjusted rank), single position at a time.
-  * v2 freshness gate: the 90-min (6-step) return must ALSO be above +1.75%.
-    v1's worst training slice (0.9665) came from buying a rally whose 2h
-    return was still above threshold while its 90-min return had decayed to
-    +1.27% — a stale move. The gate rejects stale entries: the move must
-    still be sharp in the last 90 minutes, not merely positive over 2h.
-    Measured margin at the rejected signal: 90-min return 127 bps vs the
-    175 bps bar. The gate keeps both real v1 entries and costs nothing on
-    the full window (grade-local 1.038511, identical to v1) while lifting
-    the worst slice to 1.0000 (v1: 0.9665) and the worst perturbed full
-    score to 1.0198 (v1: 0.9454). Validated 7 Dec 2026: grade-local
-    --driver process score 1038510636671 pBTC, final 1.068179 BTC, worst DD
-    2.7774%, 4 trades (all RAY), fees 0.009831 BTC, 0 rejected, L1 regrade
-    byte-identical; walk-forward slices 1.000000 / 1.000000 / 1.036020;
-    determinism byte-identical over two runs; odd inputs 9/9 hold.
-  * Position size 80% of total holdings when recent volatility is low,
-    60% mid, 40% high. Size is clamped so the spend never exceeds free BTC
-    cash (a buy the engine would reject is never sent).
-  * Exits: 8h momentum turns negative, a crash (2h return below -3%), the
-    own-equity drawdown brake, or the final flatten at step 283.
-  * Drawdown brake: own equity 3% below its peak -> sell everything, no new
-    entries for 24 steps, then re-entry needs +1.00% extra slow momentum.
-  * Forced trade: if no trade has filled by step 192, buy 20% of the
-    strongest asset (prize eligibility needs >= 1 filled trade).
-  * No new entries from step 272, no entries after the flatten step.
+Idea in one paragraph: buy only the asset that leads on 8-hour momentum
+per unit of recent volatility, and only while its move is still fresh --
+both the 2-hour return and the 90-minute return must clear +1.75% with
+the 8-hour return positive. The 90-minute condition is the v2 freshness
+gate: a 2-hour figure can stay elevated after a rally has gone stale,
+whereas requiring the shorter window to clear the same bar means the
+move is still sharp right now. One position at a time, sized by
+volatility (80/60/40 percent of equity), never spending more than the
+free cash balance.
 
-State mirrors the engine exactly: pending orders fill at the next candle's
-open (settled when the asset's next line arrives at t + 15 min); a pending
-order whose asset has no candle at the next step is rejected and dropped.
+Risk controls: leave when 8-hour momentum rolls over or the 2-hour
+return crashes through -3%; a 3% fall of own equity from its peak trips
+a brake that exits, pauses entries for 24 steps, and then demands an
+extra +1% of slow momentum for the first re-entry; eight quiet steps
+follow any sale; entries stop at step 272 and everything is flattened
+from step 283. If nothing has filled by step 192 a small 20% purchase
+of the leading asset guarantees at least one filled trade.
+
+Accounting mirrors the engine: an order placed on one candle fills at
+the open of that asset's next candle (15 minutes later); if that candle
+never arrives the order is rejected and forgotten. All arithmetic is
+integer arithmetic -- no floats, clocks, randomness or network -- so
+replays are byte-for-byte reproducible. Unparseable lines get a hold.
 """
 
 import json
 import sys
 
-STEP_MS = 15 * 60_000
-PBTC = 10 ** 12
-START_PBTC = PBTC
-ASSETS = ("ETH", "SOL", "RAY")
+# Time and money units.
+CANDLE_MS = 900_000            # 15 minutes between candles
+UNIT = 10 ** 12                # pBTC per BTC; quantities use the same scale
+OPENING_CASH = UNIT            # the book starts with 1 BTC
+SYMBOLS = ("ETH", "SOL", "RAY")
 
-# ---- parameters (validated; see DESIGN-btc-ledger.md and ACC-BTC-LEDGER.md) ----
-FAST_N = 8            # fast momentum lookback, steps (2h)
-SLOW_N = 32           # slow momentum lookback, steps (8h)
-ENTRY_FAST_BPS = 175  # fast return must exceed +1.75% over 2h
-SHARP_N = 6           # freshness lookback, steps (90 min) — v2
-SHARP_BPS = 175       # 90-min return must also exceed +1.75% — v2
-ENTRY_SLOW_BPS = 0    # slow return must be positive
-VOL_N = 16            # volatility window, steps (4h)
-VOL_LO_BPS = 40       # mean |15m| return at/below this -> full size
-VOL_HI_BPS = 70       # ... at/below this -> mid size, else min size
-VOL_MAX_BPS = 120     # above this -> no entry at all
-SIZE_BASE = 80        # % of total holdings, low vol
-SIZE_MID = 60         # % of total holdings, mid vol
-SIZE_MIN = 40         # % of total holdings, high vol
-EXIT_FAST_BPS = -300  # crash exit: 2h return below -3.00%
-EXIT_SLOW_BPS = 0     # trend exit: 8h return below 0
-BRAKE_BPS = 300       # own-equity drawdown brake: 3.00% below peak
-COOLDOWN = 24         # steps with no entries after a brake (6h)
-BRAKE_REENTRY_BPS = 100  # extra slow momentum needed for first post-brake entry
-FORCE_STEP = 192      # if no filled trade by here, force a 20% trade
-FORCE_PCT = 20
-ENTRY_CUTOFF = 272    # no new entries from this step
-FLATTEN_STEP = 283    # sell everything still held from this step
-REENTRY_COOLDOWN = 8  # steps with no entries after any sell
+# Momentum windows, counted in candles.
+FAST_WINDOW = 8                # 2 hours
+SLOW_WINDOW = 32               # 8 hours
+FRESH_WINDOW = 6               # 90 minutes (v2 freshness gate)
 
-HOLD = '{"action":"hold"}\n'
+# Entry thresholds, in basis points.
+FAST_BAR_BPS = 175             # 2-hour return must exceed +1.75%
+FRESH_BAR_BPS = 175            # 90-minute return must also exceed +1.75%
+SLOW_BAR_BPS = 0               # 8-hour return must be positive
+
+# Volatility gauge: mean absolute 15-minute return over 4 hours.
+VOL_WINDOW = 16
+VOL_CALM_BPS = 40              # at or below: largest size
+VOL_BUSY_BPS = 70              # at or below: middle size, above: smallest
+VOL_CEILING_BPS = 120          # above: stay out entirely
+SIZE_CALM = 80                 # percent of equity
+SIZE_BUSY = 60
+SIZE_WILD = 40
+
+# Exit and brake settings.
+CRASH_BPS = -300               # 2-hour return below -3% forces an exit
+TREND_FLOOR_BPS = 0            # 8-hour return below zero forces an exit
+BRAKE_DROP_BPS = 300           # equity 3% under its peak trips the brake
+BRAKE_PAUSE = 24               # entry pause after a brake, in steps
+BRAKE_EXTRA_BPS = 100          # extra slow momentum for first re-entry
+POST_SALE_PAUSE = 8            # entry pause after any sale, in steps
+
+# Schedule guards.
+FORCED_STEP = 192              # force a trade if none has filled by here
+FORCED_SIZE = 20               # percent of equity for that trade
+LAST_ENTRY_STEP = 272          # no fresh entries from here on
+FLATTEN_STEP = 283             # sell whatever remains from here on
+MIN_SIZE = 20                  # never place a buy smaller than this percent
+
+HOLD_LINE = '{"action":"hold"}\n'
+
+# Sanity relationships the schedule and sizing rules rely on. These are
+# compile-time facts about the constants above, not runtime inputs.
+assert FRESH_WINDOW < FAST_WINDOW < SLOW_WINDOW
+assert VOL_CALM_BPS < VOL_BUSY_BPS < VOL_CEILING_BPS
+assert SIZE_WILD < SIZE_BUSY < SIZE_CALM <= 100
+assert FORCED_SIZE == MIN_SIZE
+assert FORCED_STEP < LAST_ENTRY_STEP < FLATTEN_STEP
+assert BRAKE_DROP_BPS > 0 and CRASH_BPS < TREND_FLOOR_BPS
 
 
-def bps(new, old):
-    """Return of new vs old in basis points, integer math (floor division)."""
-    return (new - old) * 10000 // old
+def change_bps(now, before):
+    """Basis-point move from ``before`` to ``now`` (floor division)."""
+    return (now - before) * 10_000 // before
 
 
-def value(qty, price):
-    """pBTC that qty (1e-12 units) is worth at price (pBTC per whole unit)."""
-    return qty * price // PBTC
+def marked_value(quantity, price):
+    """Value in pBTC of ``quantity`` units marked at ``price``."""
+    return quantity * price // UNIT
 
 
-def after_fee(x):
-    """x after the 0.3% fee."""
-    return x * 9970 // 10000
+def net_of_fee(amount):
+    """``amount`` after the engine's 0.3% fee."""
+    return amount * 9_970 // 10_000
 
 
-class Bot:
+class Ledger:
+    """Mutable book plus the decision rule, one candle at a time."""
+
     def __init__(self):
-        self.hist = {a: [] for a in ASSETS}
-        self.cash = START_PBTC
-        self.qty = {a: 0 for a in ASSETS}
-        # asset -> ("buy", spend, t) | ("sell", qty, t)
-        self.pending = {}
-        self.pending_buy_spend = 0
-        self.step = -1
-        self.last_t = None
-        self.peak = START_PBTC
-        self.brake_until = -1
-        self.braked = False
-        self.post_brake = False
-        self.trades_filled = 0
-        self.forced = False
-        self.no_entry_until = -1
+        self.closes = {symbol: [] for symbol in SYMBOLS}
+        self.free_btc = OPENING_CASH
+        self.holdings = {symbol: 0 for symbol in SYMBOLS}
+        # symbol -> (side, amount, stamp); amount is pBTC to spend on a
+        # buy and quantity to deliver on a sale.
+        self.awaiting = {}
+        self.reserved_btc = 0      # cash earmarked by awaiting buys
+        self.tick = -1             # index of the current candle step
+        self.prev_stamp = None
+        self.high_water = OPENING_CASH
+        self.brake_on = False
+        self.brake_releases = -1
+        self.needs_extra_momentum = False
+        self.fills = 0
+        self.forced_done = False
+        self.entries_blocked_until = -1
+
+    # -- bookkeeping ---------------------------------------------------
 
     def equity(self):
-        e = self.cash
-        for a in ASSETS:
-            q = self.qty[a]
-            if q > 0 and self.hist[a]:
-                e += value(q, self.hist[a][-1])
-        return e
+        total = self.free_btc
+        for symbol in SYMBOLS:
+            quantity = self.holdings[symbol]
+            history = self.closes[symbol]
+            if quantity > 0 and history:
+                total += marked_value(quantity, history[-1])
+        return total
 
-    def _settle(self, asset, t, op, cl):
-        """Settle this asset's pending order: it filled at this candle's open
-        only when this candle is the very next step; otherwise it was rejected
-        (no candle at the next step) and nothing changed."""
-        pend = self.pending.get(asset)
-        if pend is None:
+    def settle(self, symbol, stamp, open_price):
+        """Apply or drop this symbol's awaiting order.
+
+        It fills at this candle's open only when this candle is the
+        immediate successor of the one that placed the order; a gap
+        means the engine rejected it and the book is untouched.
+        """
+        order = self.awaiting.get(symbol)
+        if order is None:
             return
-        side, amount, pt = pend
-        if t != pt + STEP_MS:
-            del self.pending[asset]
+        side, amount, placed_at = order
+        del self.awaiting[symbol]
+        if stamp != placed_at + CANDLE_MS:
             if side == "buy":
-                self.pending_buy_spend -= amount
+                self.reserved_btc -= amount
             return
         if side == "buy":
-            q = after_fee(amount) * PBTC // op
-            if q > 0:
-                self.cash -= amount
-                self.qty[asset] += q
-                self.trades_filled += 1
-            self.pending_buy_spend -= amount
+            received = net_of_fee(amount) * UNIT // open_price
+            if received > 0:
+                self.free_btc -= amount
+                self.holdings[symbol] += received
+                self.fills += 1
+            self.reserved_btc -= amount
         else:
-            got = after_fee(value(amount, op))
-            self.cash += got
-            self.qty[asset] -= amount
-            self.trades_filled += 1
-        del self.pending[asset]
+            self.free_btc += net_of_fee(marked_value(amount, open_price))
+            self.holdings[symbol] -= amount
+            self.fills += 1
 
-    def _signals(self, asset):
-        h = self.hist[asset]
-        n = len(h)
-        fast = bps(h[-1], h[-1 - FAST_N]) if n > FAST_N else None
-        slow = bps(h[-1], h[-1 - SLOW_N]) if n > SLOW_N else None
-        vol = None
-        if n > VOL_N:
-            s = 0
-            for i in range(n - VOL_N, n):
-                s += abs(bps(h[i], h[i - 1]))
-            vol = s // VOL_N
-        return fast, slow, vol
+    def sale_awaiting(self, symbol):
+        order = self.awaiting.get(symbol)
+        return order is not None and order[0] == "sell"
 
-    def _sharp(self, asset):
-        """90-min return in bps, or None without enough history. The v2
-        freshness gate: the move must still be sharp in the last 90 min."""
-        h = self.hist[asset]
-        if len(h) > SHARP_N:
-            return bps(h[-1], h[-1 - SHARP_N])
-        return None
-
-    def _size_pct(self, vol):
-        if vol is None:
-            return SIZE_BASE
-        if vol <= VOL_LO_BPS:
-            return SIZE_BASE
-        if vol <= VOL_HI_BPS:
-            return SIZE_MID
-        return SIZE_MIN
-
-    def _sell(self, asset, t):
-        self.pending[asset] = ("sell", self.qty[asset], t)
-        self.no_entry_until = self.step + REENTRY_COOLDOWN
+    def place_sale(self, symbol, stamp):
+        self.awaiting[symbol] = ("sell", self.holdings[symbol], stamp)
+        self.entries_blocked_until = self.tick + POST_SALE_PAUSE
         return '{"action":"sell","pct":100}\n'
 
-    def decide(self, asset, t, op, cl):
-        if t != self.last_t:
-            self.step += 1
-            self.last_t = t
-        self._settle(asset, t, op, cl)
-        self.hist[asset].append(cl)
-        eq = self.equity()
-        if eq > self.peak:
-            self.peak = eq
-        # --- drawdown brake on own equity ---
-        if not self.braked and eq * 10000 < self.peak * (10000 - BRAKE_BPS):
-            self.braked = True
-            self.post_brake = True
-            self.brake_until = self.step + COOLDOWN
-            if self.qty[asset] > 0 and not (
-                self.pending.get(asset) and self.pending[asset][0] == "sell"
-            ):
-                return self._sell(asset, t)
-            return HOLD
-        if self.braked and self.step < self.brake_until:
-            return HOLD
-        if self.braked and self.step >= self.brake_until:
-            self.braked = False
-        # --- exits for the held asset ---
-        if self.qty[asset] > 0 and not (
-            self.pending.get(asset) and self.pending[asset][0] == "sell"
-        ):
-            fast, slow, _vol = self._signals(asset)
-            exit_now = False
-            if fast is not None and fast < EXIT_FAST_BPS:
-                exit_now = True
-            if slow is not None and slow < EXIT_SLOW_BPS:
-                exit_now = True
-            if self.step >= FLATTEN_STEP:
-                exit_now = True
-            if exit_now:
-                return self._sell(asset, t)
-            return HOLD
-        # --- entries: only when flat everywhere (single position) ---
-        held = any(
-            self.qty[a] > 0
-            or (self.pending.get(a) and self.pending[a][0] == "buy")
-            for a in ASSETS
+    # -- signals --------------------------------------------------------
+
+    def readings(self, symbol):
+        """(fast, slow, volatility) in bps; None where history is short."""
+        history = self.closes[symbol]
+        depth = len(history)
+        fast = change_bps(history[-1], history[-1 - FAST_WINDOW]) \
+            if depth > FAST_WINDOW else None
+        slow = change_bps(history[-1], history[-1 - SLOW_WINDOW]) \
+            if depth > SLOW_WINDOW else None
+        volatility = None
+        if depth > VOL_WINDOW:
+            wiggle = 0
+            for index in range(depth - VOL_WINDOW, depth):
+                wiggle += abs(change_bps(history[index], history[index - 1]))
+            volatility = wiggle // VOL_WINDOW
+        return fast, slow, volatility
+
+    def fresh_return(self, symbol):
+        """90-minute return in bps, or None without enough closes."""
+        history = self.closes[symbol]
+        if len(history) > FRESH_WINDOW:
+            return change_bps(history[-1], history[-1 - FRESH_WINDOW])
+        return None
+
+    def size_for(self, volatility):
+        if volatility is None or volatility <= VOL_CALM_BPS:
+            return SIZE_CALM
+        if volatility <= VOL_BUSY_BPS:
+            return SIZE_BUSY
+        return SIZE_WILD
+
+    def affordable_percent(self, worth):
+        """Largest buy percent of ``worth`` that free cash can cover.
+
+        Cash already earmarked by an awaiting buy is not free, and a
+        worthless book affords nothing. Integer floor division keeps
+        the resulting spend at or below the cash actually available.
+        """
+        if worth <= 0:
+            return 0
+        return (self.free_btc - self.reserved_btc) * 100 // worth
+
+    def leading_symbol(self):
+        """Strongest symbol by slow momentum per unit of volatility."""
+        leader = None
+        leader_score = None
+        for symbol in SYMBOLS:
+            if len(self.closes[symbol]) <= SLOW_WINDOW:
+                continue
+            _fast, slow, volatility = self.readings(symbol)
+            if slow is None:
+                continue
+            score = slow * 100 // volatility if volatility else slow
+            if leader_score is None or score > leader_score:
+                leader, leader_score = symbol, score
+        return leader
+
+    # -- the decision ---------------------------------------------------
+
+    def on_candle(self, symbol, stamp, open_price, close_price):
+        if stamp != self.prev_stamp:
+            self.tick += 1
+            self.prev_stamp = stamp
+        self.settle(symbol, stamp, open_price)
+        self.closes[symbol].append(close_price)
+
+        worth = self.equity()
+        if worth > self.high_water:
+            self.high_water = worth
+
+        # Drawdown brake on own equity.
+        if not self.brake_on and \
+                worth * 10_000 < self.high_water * (10_000 - BRAKE_DROP_BPS):
+            self.brake_on = True
+            self.needs_extra_momentum = True
+            self.brake_releases = self.tick + BRAKE_PAUSE
+            if self.holdings[symbol] > 0 and not self.sale_awaiting(symbol):
+                return self.place_sale(symbol, stamp)
+            return HOLD_LINE
+        if self.brake_on:
+            if self.tick < self.brake_releases:
+                return HOLD_LINE
+            self.brake_on = False
+
+        # A held symbol is only ever sold or kept; it never adds.
+        if self.holdings[symbol] > 0 and not self.sale_awaiting(symbol):
+            fast, slow, _volatility = self.readings(symbol)
+            leaving = self.tick >= FLATTEN_STEP
+            if fast is not None and fast < CRASH_BPS:
+                leaving = True
+            if slow is not None and slow < TREND_FLOOR_BPS:
+                leaving = True
+            if leaving:
+                return self.place_sale(symbol, stamp)
+            return HOLD_LINE
+
+        # Entries require a completely flat book: nothing held and no
+        # buy already on its way.
+        busy = any(
+            self.holdings[s] > 0
+            or (self.awaiting.get(s) is not None and self.awaiting[s][0] == "buy")
+            for s in SYMBOLS
         )
-        if held:
-            return HOLD
-        if self.pending.get(asset) and self.pending[asset][0] == "sell":
-            return HOLD
-        if self.step >= ENTRY_CUTOFF or self.step < self.no_entry_until:
-            return HOLD
-        if FLATTEN_STEP is not None and self.step >= FLATTEN_STEP:
-            return HOLD
-        if len(self.hist[asset]) <= SLOW_N:
-            return HOLD
-        # best asset by slow momentum per unit of volatility
-        best, best_key = None, None
-        for a in ASSETS:
-            if len(self.hist[a]) > SLOW_N:
-                _f, s, v = self._signals(a)
-                if s is None:
-                    continue
-                key = s * 100 // v if v else s
-                if best_key is None or key > best_key:
-                    best, best_key = a, key
-        if asset != best:
-            return HOLD
-        fast, slow, vol = self._signals(asset)
-        sharp = self._sharp(asset)
-        entry_slow = ENTRY_SLOW_BPS + (BRAKE_REENTRY_BPS if self.post_brake else 0)
-        force = (
-            self.trades_filled == 0
-            and not self.forced
-            and self.step >= FORCE_STEP
-            and not self.braked
+        if busy or self.sale_awaiting(symbol):
+            return HOLD_LINE
+        if self.tick >= LAST_ENTRY_STEP or self.tick < self.entries_blocked_until:
+            return HOLD_LINE
+        if self.tick >= FLATTEN_STEP:
+            return HOLD_LINE
+        if len(self.closes[symbol]) <= SLOW_WINDOW:
+            return HOLD_LINE
+        if symbol != self.leading_symbol():
+            return HOLD_LINE
+
+        fast, slow, volatility = self.readings(symbol)
+        fresh = self.fresh_return(symbol)
+        slow_bar = SLOW_BAR_BPS + (BRAKE_EXTRA_BPS if self.needs_extra_momentum else 0)
+        forcing = (
+            self.fills == 0
+            and not self.forced_done
+            and self.tick >= FORCED_STEP
+            and not self.brake_on
         )
-        ok = False
-        if force:
-            ok = True
-        elif vol is not None and vol > VOL_MAX_BPS:
-            ok = False
-        elif (
-            slow is not None
-            and fast is not None
-            and sharp is not None
-            and slow > entry_slow
-            and fast > ENTRY_FAST_BPS
-            and sharp > SHARP_BPS
-        ):
-            ok = True
-        if not ok:
-            return HOLD
-        pct = FORCE_PCT if force else self._size_pct(vol)
-        # never send a buy the engine would reject: spend must fit free cash
-        eq2 = self.equity()
-        max_pct = (self.cash - self.pending_buy_spend) * 100 // eq2 if eq2 > 0 else 0
-        if pct > max_pct:
-            pct = max_pct
-        if pct < 20:
-            return HOLD
-        spend = eq2 * pct // 100
-        self.pending[asset] = ("buy", spend, t)
-        self.pending_buy_spend += spend
-        if force:
-            self.forced = True
+        if forcing:
+            wanted = True
+        elif volatility is not None and volatility > VOL_CEILING_BPS:
+            wanted = False
         else:
-            self.post_brake = False
-        return '{"action":"buy","pct":%d}\n' % pct
+            wanted = (
+                slow is not None
+                and fast is not None
+                and fresh is not None
+                and slow > slow_bar
+                and fast > FAST_BAR_BPS
+                and fresh > FRESH_BAR_BPS
+            )
+        if not wanted:
+            return HOLD_LINE
+
+        percent = FORCED_SIZE if forcing else self.size_for(volatility)
+        # Clamp to free cash so the engine never sees an unaffordable buy.
+        worth = self.equity()
+        affordable = self.affordable_percent(worth)
+        if percent > affordable:
+            percent = affordable
+        if percent < MIN_SIZE:
+            return HOLD_LINE
+
+        spend = worth * percent // 100
+        self.awaiting[symbol] = ("buy", spend, stamp)
+        self.reserved_btc += spend
+        if forcing:
+            self.forced_done = True
+        else:
+            self.needs_extra_momentum = False
+        return '{"action":"buy","pct":%d}\n' % percent
 
 
-def parse_line(line):
-    """Parse one candle line; returns (asset, t, open, close) or None (hold)."""
+def decode_candle(line):
+    """Parse one candle line into (symbol, stamp, open, close) or None."""
     try:
-        c = json.loads(line)
+        payload = json.loads(line)
     except (ValueError, RecursionError):
         return None
-    if not isinstance(c, dict):
+    if not isinstance(payload, dict):
         return None
-    asset, t, open_, close = c.get("asset"), c.get("t"), c.get("open"), c.get("close")
-    if asset not in ASSETS or type(t) is not int:
+    symbol = payload.get("asset")
+    stamp = payload.get("t")
+    open_text = payload.get("open")
+    close_text = payload.get("close")
+    if symbol not in SYMBOLS or type(stamp) is not int:
         return None
-    if not (
-        isinstance(open_, str)
-        and open_.isascii()
-        and open_.isdigit()
-        and isinstance(close, str)
-        and close.isascii()
-        and close.isdigit()
-    ):
+    for text in (open_text, close_text):
+        if not (isinstance(text, str) and text.isascii() and text.isdigit()):
+            return None
+        if len(text) > 20:
+            return None
+    open_price, close_price = int(open_text), int(close_text)
+    if open_price <= 0 or close_price <= 0:
         return None
-    if len(open_) > 20 or len(close) > 20:
-        return None
-    o, k = int(open_), int(close)
-    if o <= 0 or k <= 0:
-        return None
-    return asset, t, o, k
+    return symbol, stamp, open_price, close_price
 
 
-def main():
-    bot = Bot()
-    src = sys.stdin.buffer
-    out = sys.stdout
+def run():
+    ledger = Ledger()
+    source = sys.stdin.buffer
+    sink = sys.stdout
     while True:
-        raw = src.readline()
+        raw = source.readline()
         if not raw:
             return
-        line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-        parsed = parse_line(line)
-        if parsed is None:
-            out.write(HOLD)
+        text = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+        candle = decode_candle(text)
+        if candle is None:
+            sink.write(HOLD_LINE)
         else:
-            asset, t, o, k = parsed
-            out.write(bot.decide(asset, t, o, k))
-        out.flush()
+            sink.write(ledger.on_candle(*candle))
+        sink.flush()
 
 
-main()
+run()
